@@ -5,13 +5,21 @@ function named(fields, values) {
     return JSON.stringify(Object.fromEntries(fields.map(field => [field.variable ?? field.key, values[field.key] ?? null])));
 }
 
-function buildPrompt(context, { id, previousValues, values, targets, fields }) {
-    const active = fields.filter(field => field.enabled);
+function fieldRules(context, active) {
     const names = { char: context.name2 || '답변하는 캐릭터', user: context.name1 || '사용자' };
-    const rules = active.map(field => {
+    return active.map(field => {
         const rule = (field.rule ?? '').trim().replace(/\{\{\s*(char|user)\s*\}\}/gi, (_, name) => names[name.toLowerCase()]);
         return `- ${field.variable ?? field.key}${field.type === 'gauge' ? ' (integer 0-100)' : ''}: ${rule || field.label}`;
-    });
+    }).join('\n');
+}
+
+function cleanValues(value, fields) {
+    const clean = aiPatch({ mes: formatStatus('', value) }, fields);
+    return Object.fromEntries(Object.entries(clean).filter(([, item]) => item !== null));
+}
+
+function buildPrompt(context, { id, previousValues, values, targets, fields }) {
+    const active = fields.filter(field => field.enabled);
     const wanted = new Map(targets.map(target => [target.id, target]));
     const first = Math.min(id, ...wanted.keys());
     const last = Math.max(id, ...wanted.keys());
@@ -28,7 +36,7 @@ function buildPrompt(context, { id, previousValues, values, targets, fields }) {
     return [
         'You correct the status records attached to messages of a roleplay. Do not continue the story.',
         `The user edited the status of message #${id}. Treat the edited status as the truth and correct the statuses of the other numbered messages so that the whole timeline agrees with it.`,
-        `Status fields and their writing rules:\n${rules.join('\n')}`,
+        `Status fields and their writing rules:\n${fieldRules(context, active)}`,
         `Message #${id} before the edit: ${named(active, previousValues)}\nMessage #${id} after the edit: ${named(active, values)}`,
         `Messages in chronological order:\n\n${story.join('\n\n')}`,
         [
@@ -55,9 +63,37 @@ export async function requestSync(context, request) {
     for (const [, number, code] of String(answer ?? '').matchAll(/#?\b(\d+)\b["*\s]*:\s*(\{[^{}]*\})/g)) {
         const value = parseStatusCode(code);
         if (!value || !wanted.has(Number(number))) continue;
-        const clean = aiPatch({ mes: formatStatus('', value) }, request.fields);
-        patches.set(Number(number), Object.fromEntries(Object.entries(clean).filter(([, item]) => item !== null)));
+        patches.set(Number(number), cleanValues(value, request.fields));
     }
     if (!patches.size) throw new Error('AI가 답을 알아볼 수 없게 보냈어요.');
     return patches;
+}
+
+/** Asks the connected model to write the status of one message from its text. */
+export async function requestAnalysis(context, { id, previousValues, fields }) {
+    const active = fields.filter(field => field.enabled);
+    const textOf = message => splitStatus(message.mes ?? '', fields).body;
+    const message = context.chat[id];
+    const before = context.chat.slice(0, id).findLast(item => item && !item.is_system);
+    const prompt = [
+        'You write the status record of one roleplay message. Do not continue the story.',
+        `Status fields and their writing rules:\n${fieldRules(context, active)}`,
+        `Status before this message: ${named(active, previousValues)}`,
+        ...(before ? [`Message just before it, for context only | ${before.name}:\n${textOf(before)}`] : []),
+        `Message to analyze | ${message.name}:\n${textOf(message)}`,
+        [
+            'Write the status as it is at the end of the message to analyze.',
+            '- Take every detail the message states or clearly implies: passing time, a new day, movement, clothes, pose, mood.',
+            '- Keep the earlier value where the message gives no reason to change it.',
+            '- Where there is no earlier value and no detail, choose a plausible value that fits the scene.',
+            `Answer with only one JSON object holding exactly these keys: ${active.map(field => field.variable ?? field.key).join(', ')}. Write nothing else.`,
+        ].join('\n'),
+    ].join('\n\n');
+    const answer = String(await requestAnswer(context, prompt, 8192, 'AI가 빈 답을 보냈어요.') ?? '');
+    for (const [code] of [...answer.matchAll(/\{[^{}]*\}/g)].reverse()) {
+        const value = parseStatusCode(code);
+        const clean = value && cleanValues(value, fields);
+        if (clean && Object.keys(clean).length) return clean;
+    }
+    throw new Error('AI가 답을 알아볼 수 없게 보냈어요.');
 }

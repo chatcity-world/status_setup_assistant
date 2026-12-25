@@ -807,6 +807,22 @@
 .rp-status-editor [role="alert"] { color: #e5534b; }
 .rp-status-editor [role="alert"]:empty { display: none; }
 
+.rp-status-editor-header {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+}
+
+.rp-status-editor-header .menu_button {
+    width: auto;
+    margin: 0;
+    white-space: nowrap;
+}
+
+.rp-status-editor .menu_button:disabled { opacity: .6; }
+
 .rp-status-editor-range {
     display: flex;
     flex-wrap: wrap;

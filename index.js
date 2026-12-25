@@ -7,7 +7,7 @@ import {
 import { applyCardTypography, createCardRenderer } from './theme.js';
 import { mountSettings } from './ui.js';
 import { addEditButton, confirmChanges, openStatusEditor } from './editor.js';
-import { requestSync } from './sync.js';
+import { requestAnalysis, requestSync } from './sync.js';
 
 const getContext = () => SillyTavern.getContext();
 const { eventSource, eventTypes: events, messageFormatter } = getContext();
@@ -336,7 +336,14 @@ async function editStatus(id) {
     const values = cards.get(id)?.values ?? {};
     const ids = [...cards.keys()];
     const available = { before: ids.filter(other => other < id).length, after: ids.filter(other => other > id).length };
-    const edited = await openStatusEditor(context, message, settings.fields, values, available);
+    const previousId = ids.filter(other => other < id).at(-1);
+    const analyze = async () => {
+        const now = getContext();
+        if (syncing || streamingId(now) >= 0) throw new Error('AI가 다른 답을 쓰는 중이에요. 끝난 뒤에 다시 눌러 주세요.');
+        const previousValues = cards.get(previousId)?.values ?? {};
+        return { ...previousValues, ...await requestAnalysis(now, { id, previousValues, fields: settings.fields }) };
+    };
+    const edited = await openStatusEditor(context, message, settings.fields, values, available, analyze);
     if (!edited) return;
 
     const current = getContext();

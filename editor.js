@@ -11,6 +11,11 @@ export function addEditButton(message) {
     buttons.prepend(button);
 }
 
+function codeFor(fields, values) {
+    return JSON.stringify(Object.fromEntries(fields.filter(field => field.enabled)
+        .map(field => [field.variable ?? field.key, Object.hasOwn(values, field.key) ? values[field.key] : ''])), null, 2);
+}
+
 function initialCode(codes, message, fields, values) {
     const parsed = codes.map(parseStatusCode);
     // Show a code that cannot be read as it is, so it can be corrected by hand.
@@ -26,9 +31,7 @@ function initialCode(codes, message, fields, values) {
         }
         return { code: JSON.stringify(result, null, 2) };
     }
-    const previous = fields.filter(field => field.enabled)
-        .map(field => [field.variable ?? field.key, Object.hasOwn(values, field.key) ? values[field.key] : '']);
-    return { code: JSON.stringify(Object.fromEntries(previous), null, 2), missing: true };
+    return { code: codeFor(fields, values), missing: true };
 }
 
 const MAX_BEFORE = 5;
@@ -46,8 +49,11 @@ function countPicker(name, side, maximum) {
     return { label, select };
 }
 
-/** `available` holds how many replies with a status exist before and after this message. */
-export async function openStatusEditor(context, message, fields, values, available) {
+/**
+ * `available` holds how many replies with a status exist before and after this message.
+ * `analyze` resolves to new values read from the message text.
+ */
+export async function openStatusEditor(context, message, fields, values, available, analyze) {
     const { body, codes } = splitStatus(message.mes, fields);
     const { code, missing } = initialCode(codes, message, fields, values);
 
@@ -64,9 +70,16 @@ export async function openStatusEditor(context, message, fields, values, availab
     input.setAttribute('aria-label', '상태창 코드');
     const error = document.createElement('p');
     error.setAttribute('role', 'alert');
-    content.append(title);
+    const analyzeButton = document.createElement('button');
+    analyzeButton.type = 'button';
+    analyzeButton.className = 'menu_button';
+    analyzeButton.textContent = '본문 분석해서 채우기';
+    const header = document.createElement('div');
+    header.className = 'rp-status-editor-header';
+    header.append(title, analyzeButton);
+    content.append(header);
+    const note = document.createElement('p');
     if (missing) {
-        const note = document.createElement('p');
         note.textContent = '이 메시지에는 상태창이 없어서 직전 상태를 채워 뒀어요.';
         content.append(note);
     }
@@ -87,12 +100,36 @@ export async function openStatusEditor(context, message, fields, values, availab
     input.addEventListener('input', () => { error.textContent = ''; });
 
     const { AFFIRMATIVE, CUSTOM1: SYNC } = context.POPUP_RESULT;
+    let analyzing = false;
+    analyzeButton.addEventListener('click', async () => {
+        if (analyzing) return;
+        analyzing = analyzeButton.disabled = input.readOnly = true;
+        analyzeButton.textContent = '분석 중…';
+        error.textContent = '';
+        try {
+            input.value = codeFor(fields, await analyze());
+            input.scrollTop = 0;
+            error.textContent = '';
+            note.remove();
+        } catch (reason) {
+            console.error('[RP Status] analysis failed', reason);
+            error.textContent = reason.message || 'AI 응답을 받지 못했어요.';
+        } finally {
+            analyzing = analyzeButton.disabled = input.readOnly = false;
+            analyzeButton.textContent = '본문 분석해서 채우기';
+        }
+    });
+
     let value;
     const popup = new context.Popup(content, context.POPUP_TYPE.CONFIRM, '', {
         okButton: '저장',
         cancelButton: '취소',
         onClosing: closing => {
             if (closing.result !== AFFIRMATIVE && closing.result !== SYNC) return true;
+            if (analyzing) {
+                error.textContent = '분석이 끝난 뒤에 저장해 주세요.';
+                return false;
+            }
             value = parseStatusCode(input.value);
             if (value) return true;
             error.textContent = '쉼표나 따옴표가 빠진 곳이 있어요. 확인하고 다시 저장해 주세요.';
