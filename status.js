@@ -133,6 +133,54 @@ export function stripStatus(text, streaming = false) {
     return cleaned;
 }
 
+const GAP = String.raw`[\s\\\u200b\u2060\ufeff]*`;
+const looseTag = slash => String.raw`(?:\\?\[${GAP}){1,2}${slash}${GAP}RP[\s\\_-]*STATUS${GAP}\](?:${GAP}\])?`;
+const OPEN_TAG = looseTag('');
+const CLOSE_TAG = looseTag('/');
+// Without a closing marker, stop at the end of the JSON so roleplay text after it is never lost.
+const LOOSE_BLOCK = new RegExp(
+    String.raw`(?:\x60{3}(?:json)?\s*)?${OPEN_TAG}(?:((?:(?!${OPEN_TAG})[\s\S])*?)${CLOSE_TAG}|(\s*(?:\x60{3}(?:json)?\s*)?\{[^{}]*\}))?(?:\s*(?:${CLOSE_TAG}|${OPEN_TAG}(?=\s*(?:\x60{3}\s*)?$)))?(?:\s*\x60{3}(?=\s*(?:\n|$)))?`, 'gi');
+const BARE_BLOCK = /(?:```(?:json)?\s*)?(\{[^{}]*\})\s*(?:```)?\s*$/i;
+
+export function parseStatusCode(code) {
+    const json = code.replace(new RegExp(`${OPEN_TAG}|${CLOSE_TAG}`, 'gi'), '').trim()
+        .replace(/^```(?:json)?\s*([\s\S]*?)\s*(?:```)?$/i, '$1');
+    // Phone keyboards turn straight quotes into curly ones.
+    for (const text of [json, json.replace(/[“”„‟＂]/g, '"').replace(/,\s*}\s*$/, '}')]) {
+        try {
+            const value = JSON.parse(text);
+            if (value && typeof value === 'object' && !Array.isArray(value)) return value;
+        } catch {
+            // Try the next form.
+        }
+    }
+    return undefined;
+}
+
+/** Splits a reply into roleplay text and status codes, including codes the strict reader cannot use. */
+export function splitStatus(text, fields) {
+    const codes = [];
+    let body = text.replace(LOOSE_BLOCK, (_, closed, open) => {
+        const code = (closed ?? open ?? '').trim();
+        if (code) codes.push(code);
+        return '';
+    });
+    const bare = codes.length ? undefined : body.match(BARE_BLOCK);
+    if (bare) {
+        const known = indexFields(fields);
+        const names = [...bare[1].matchAll(/["“”]([^"“”]+)["“”]\s*:/g)].filter(match => known.has(match[1]));
+        if (names.length >= Math.min(2, fields.length)) {
+            codes.push(bare[1]);
+            body = body.slice(0, bare.index);
+        }
+    }
+    return { body: body.trimEnd(), codes };
+}
+
+export function formatStatus(body, value) {
+    return `${body}\n\n${OPENING}\n${JSON.stringify(value)}\n[[/RP_STATUS]]`;
+}
+
 const parsedMessages = new WeakMap();
 
 function getRawEntries(message) {

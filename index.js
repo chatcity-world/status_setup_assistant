@@ -1,11 +1,12 @@
 import {
-    AI_KEY, STORE_KEY, aiPatch, isAssistant, promptFor, stripStatus, timeline,
+    AI_KEY, STORE_KEY, aiPatch, isAssistant, promptFor, splitStatus, stripStatus, timeline,
 } from './status.js';
 import {
     deleteCharacterProfile, getActiveSettings, loadRpSettings, profileKey, saveCharacterProfile, saveProfileSettings,
 } from './settings.js';
 import { applyCardTypography, createCardRenderer } from './theme.js';
 import { mountSettings } from './ui.js';
+import { addEditButton, openStatusEditor } from './editor.js';
 
 const getContext = () => SillyTavern.getContext();
 const { eventSource, eventTypes: events, messageFormatter } = getContext();
@@ -149,9 +150,11 @@ function render() {
     const shouldFollow = wasAtBottom && !lockedScroll;
     lockedScroll = false;
 
+    chatRoot?.classList.toggle('rp-status-enabled', enabled);
     messageCards = [];
     for (const message of chatRoot?.children ?? []) {
         if (!message.matches('.mes[mesid]')) continue;
+        addEditButton(message);
         const body = message.querySelector('.mes_text');
         const existing = [...message.querySelectorAll('.rp-status-message')];
         const row = cards.get(Number(message.getAttribute('mesid')));
@@ -303,6 +306,40 @@ function onReply(id, type) {
     requestRender();
 }
 
+async function editStatus(id) {
+    const context = getContext();
+    const message = context.chat[id];
+    const settings = settingsFor(context);
+    if (!settings?.enabled || !isAssistant(message)) return;
+    if (streamingId(context) === id) {
+        toastr.info('답장이 끝난 뒤에 수정해 주세요.');
+        return;
+    }
+    const chatKey = getChatKey(context);
+    const original = message.mes;
+    const values = getTimeline(context, settings).cards.get(id)?.values ?? {};
+    const edited = await openStatusEditor(context, message, settings.fields, values);
+    if (!edited) return;
+
+    const current = getContext();
+    if (getChatKey(current) !== chatKey || current.chat[id] !== message || message.mes !== original) {
+        toastr.warning('그사이 메시지가 바뀌어서 저장하지 않았어요. 다시 열어 주세요.');
+        return;
+    }
+    message.mes = edited.text;
+    const swipe = message.swipe_id ?? 0;
+    if (Array.isArray(message.swipes) && swipe < message.swipes.length) message.swipes[swipe] = edited.text;
+    for (const extra of [message.extra, message.swipe_info?.[swipe]?.extra]) {
+        if (!extra) continue;
+        // The saved code is complete, so it replaces values kept from an earlier part of the reply.
+        writeDecision(extra);
+        if (typeof extra.display_text === 'string') extra.display_text = splitStatus(extra.display_text, settings.fields).body;
+    }
+    current.updateMessageBlock(id, message);
+    requestRender();
+    await current.saveChat();
+}
+
 function formatMessage(text, meta) {
     if (meta.isUser || meta.isSystem || meta.isReasoning || typeof text !== 'string') return text;
     const context = getContext();
@@ -328,6 +365,10 @@ function initialize() {
         });
     }
     if (chatRoot) {
+        chatRoot.addEventListener('click', event => {
+            const button = event.target.closest?.('.rp-status-edit');
+            if (button) editStatus(Number(button.closest('.mes').getAttribute('mesid')));
+        });
         const observer = new MutationObserver(records => {
             for (const record of records) {
                 if (record.target === chatRoot || record.target.parentElement === chatRoot

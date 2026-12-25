@@ -772,3 +772,37 @@
     .rp-status-layout-color { min-height: 44px; }
     .rp-status-settings .rp-status-code-expand { min-width: 44px; }
 }
+
+#chat:not(.rp-status-enabled) .rp-status-edit,
+#chat .mes[is_user="true"] .rp-status-edit,
+#chat .mes[is_system="true"] .rp-status-edit {
+    display: none !important;
+}
+
+.rp-status-editor {
+    display: grid;
+    gap: 10px;
+    text-align: start;
+}
+
+.rp-status-editor h3,
+.rp-status-editor p { margin: 0; }
+
+.rp-status-editor p { font-size: .875rem; }
+
+.rp-status-editor textarea {
+    box-sizing: border-box;
+    width: 100%;
+    height: 42vh !important;
+    height: 42dvh !important;
+    max-height: none !important;
+    margin: 0;
+    resize: vertical;
+    font-family: var(--monoFontFamily, monospace);
+    /* iOS zooms into inputs smaller than 16px. */
+    font-size: 16px;
+    line-height: 1.5;
+}
+
+.rp-status-editor [role="alert"] { color: #e5534b; }
+.rp-status-editor [role="alert"]:empty { display: none; }
