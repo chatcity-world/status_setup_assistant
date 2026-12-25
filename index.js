@@ -1,12 +1,13 @@
 import {
-    AI_KEY, STORE_KEY, aiPatch, isAssistant, promptFor, splitStatus, stripStatus, timeline,
+    AI_KEY, STORE_KEY, aiPatch, formatStatus, isAssistant, promptFor, splitStatus, stripStatus, timeline,
 } from './status.js';
 import {
     deleteCharacterProfile, getActiveSettings, loadRpSettings, profileKey, saveCharacterProfile, saveProfileSettings,
 } from './settings.js';
 import { applyCardTypography, createCardRenderer } from './theme.js';
 import { mountSettings } from './ui.js';
-import { addEditButton, openStatusEditor } from './editor.js';
+import { addEditButton, confirmChanges, openStatusEditor } from './editor.js';
+import { requestSync } from './sync.js';
 
 const getContext = () => SillyTavern.getContext();
 const { eventSource, eventTypes: events, messageFormatter } = getContext();
@@ -306,6 +307,20 @@ function onReply(id, type) {
     requestRender();
 }
 
+function writeStatus(context, id, text, fields) {
+    const message = context.chat[id];
+    message.mes = text;
+    const swipe = message.swipe_id ?? 0;
+    if (Array.isArray(message.swipes) && swipe < message.swipes.length) message.swipes[swipe] = text;
+    for (const extra of [message.extra, message.swipe_info?.[swipe]?.extra]) {
+        if (!extra) continue;
+        // The saved code is complete, so it replaces values kept from an earlier part of the reply.
+        writeDecision(extra);
+        if (typeof extra.display_text === 'string') extra.display_text = splitStatus(extra.display_text, fields).body;
+    }
+    context.updateMessageBlock(id, message);
+}
+
 async function editStatus(id) {
     const context = getContext();
     const message = context.chat[id];
@@ -317,8 +332,11 @@ async function editStatus(id) {
     }
     const chatKey = getChatKey(context);
     const original = message.mes;
-    const values = getTimeline(context, settings).cards.get(id)?.values ?? {};
-    const edited = await openStatusEditor(context, message, settings.fields, values);
+    const cards = getTimeline(context, settings).cards;
+    const values = cards.get(id)?.values ?? {};
+    const ids = [...cards.keys()];
+    const available = { before: ids.filter(other => other < id).length, after: ids.filter(other => other > id).length };
+    const edited = await openStatusEditor(context, message, settings.fields, values, available);
     if (!edited) return;
 
     const current = getContext();
@@ -326,18 +344,89 @@ async function editStatus(id) {
         toastr.warning('그사이 메시지가 바뀌어서 저장하지 않았어요. 다시 열어 주세요.');
         return;
     }
-    message.mes = edited.text;
-    const swipe = message.swipe_id ?? 0;
-    if (Array.isArray(message.swipes) && swipe < message.swipes.length) message.swipes[swipe] = edited.text;
-    for (const extra of [message.extra, message.swipe_info?.[swipe]?.extra]) {
-        if (!extra) continue;
-        // The saved code is complete, so it replaces values kept from an earlier part of the reply.
-        writeDecision(extra);
-        if (typeof extra.display_text === 'string') extra.display_text = splitStatus(extra.display_text, settings.fields).body;
-    }
-    current.updateMessageBlock(id, message);
+    writeStatus(current, id, edited.text, settings.fields);
     requestRender();
     await current.saveChat();
+    if (edited.sync && (edited.sync.before || edited.sync.after)) await syncNeighbors(id, values, edited.sync);
+}
+
+let syncing = false;
+
+async function syncNeighbors(id, previousValues, { before, after }) {
+    if (syncing) {
+        toastr.info('이미 앞뒤 상태창을 맞추고 있어요.');
+        return;
+    }
+    const context = getContext();
+    const settings = settingsFor(context);
+    if (streamingId(context) >= 0) {
+        toastr.info('수정한 상태창은 저장했어요. 앞뒤 맞추기는 답장이 끝난 뒤에 해 주세요.');
+        return;
+    }
+    syncing = true;
+    const progress = toastr.info('앞뒤 상태창을 맞추는 중이에요…', '', { timeOut: 0, extendedTimeOut: 0, tapToDismiss: false });
+    try {
+        const { chat } = context;
+        const chatKey = getChatKey(context);
+        const fields = settings.fields;
+        const cards = getTimeline(context, settings).cards;
+        const ids = [...cards.keys()];
+        const earlier = before ? ids.filter(other => other < id).slice(-before) : [];
+        const later = ids.filter(other => other > id).slice(0, after);
+        const targets = [...earlier, ...later].map(target => ({
+            id: target, message: chat[target], text: chat[target].mes, values: cards.get(target).values,
+            place: target < id ? `앞 ${earlier.length - earlier.indexOf(target)}번째 메시지` : `뒤 ${later.indexOf(target) + 1}번째 메시지`,
+        }));
+        const patches = await requestSync(context, { id, previousValues, values: cards.get(id).values, targets, fields });
+        toastr.clear(progress, { force: true });
+
+        const unchanged = () => {
+            const current = getContext();
+            return getChatKey(current) === chatKey && settingsFor(current) === settings && settings.fields === fields
+                && targets.every(target => current.chat[target.id] === target.message && target.message.mes === target.text);
+        };
+        const changes = targets.map(target => ({
+            place: target.place,
+            body: splitStatus(target.text, fields).body,
+            fields: fields.filter(field => field.enabled && Object.hasOwn(patches.get(target.id) ?? {}, field.key)
+                && patches.get(target.id)[field.key] !== target.values[field.key])
+                .map(field => ({ label: field.label, from: target.values[field.key], to: patches.get(target.id)[field.key] })),
+        })).filter(change => change.fields.length);
+        if (!changes.length) {
+            toastr.info('앞뒤 상태창은 바꿀 게 없어요.');
+            return;
+        }
+        if (!unchanged()) {
+            toastr.warning('그사이 채팅이 바뀌어서 앞뒤 메시지는 그대로 뒀어요.');
+            return;
+        }
+        if (!await confirmChanges(context, changes)) return;
+        if (!unchanged()) {
+            toastr.warning('그사이 채팅이 바뀌어서 앞뒤 메시지는 그대로 뒀어요.');
+            return;
+        }
+
+        const current = getContext();
+        for (const target of targets) {
+            const patch = patches.get(target.id) ?? {};
+            const own = aiPatch(target.message, fields);
+            // Replies without a full status would otherwise pick up the new values of the reply before them.
+            if (!Object.keys(patch).length && fields.every(field => !field.enabled || Object.hasOwn(own, field.key))) continue;
+            const merged = { ...target.values, ...patch };
+            const named = Object.fromEntries(fields.filter(field => Object.hasOwn(merged, field.key))
+                .map(field => [field.variable ?? field.key, merged[field.key]]));
+            writeStatus(current, target.id, formatStatus(splitStatus(target.text, fields).body, named), fields);
+        }
+        requestRender();
+        await current.saveChat();
+        toastr.success('앞뒤 상태창도 맞췄어요.');
+    } catch (error) {
+        console.error('[RP Status] sync failed', error);
+        toastr.error(`${error.message || 'AI 응답을 받지 못했어요.'} 앞뒤 메시지는 그대로예요.`);
+    } finally {
+        toastr.clear(progress, { force: true });
+        syncing = false;
+    }
 }
 
 function formatMessage(text, meta) {

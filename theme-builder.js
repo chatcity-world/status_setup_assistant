@@ -199,11 +199,11 @@ export function validateTheme(code, fields, explicitVariables = false) {
     return replaceVariables(nodes, resolve, formats, expanded) ? serializeTheme(template) : clean;
 }
 
-function describeRequestError(error) {
+function describeRequestError(error, noAnswer) {
     const detail = [typeof error === 'string' ? error : '', error?.message, error?.error?.message, error?.response]
         .filter(value => typeof value === 'string').join(' ');
     const code = String(error?.status ?? error?.statusCode ?? error?.error?.status ?? '');
-    if (error?.name === 'AbortError' || /cancelled by stop|cancelled by extension/i.test(detail)) return '테마 생성이 취소됐어요.';
+    if (error?.name === 'AbortError' || /cancelled by stop|cancelled by extension/i.test(detail)) return 'AI 요청이 취소됐어요.';
     if (['401', '403'].includes(code) || /\b(?:401|403|unauthorized|forbidden)\b|invalid api key|authentication/i.test(detail)) {
         return 'API가 요청을 거절했어요. 실리태번의 API 연결에서 키와 모델 권한을 확인해 주세요.';
     }
@@ -211,13 +211,32 @@ function describeRequestError(error) {
         return 'API 사용 한도나 잔액을 확인해 주세요.';
     }
     if (code === '429' || /\b429\b|rate limit|too many requests/i.test(detail)) {
-        return 'API 요청이 너무 많아요. 잠시 뒤 다시 생성해 주세요.';
+        return 'API 요청이 너무 많아요. 잠시 뒤 다시 시도해 주세요.';
     }
-    if (/\bno message generated\b/i.test(detail)) return '모델 답변에서 테마 코드를 찾지 못했어요. 테마 설명을 짧게 적고 다시 생성해 주세요.';
+    if (/\bno message generated\b/i.test(detail)) return noAnswer;
     if (/failed to fetch|network error|networkerror/i.test(detail)) {
         return 'AI 요청을 보내지 못했어요. 실리태번 서버 연결을 확인해 주세요.';
     }
     return 'AI 요청이 실패했어요. 일반 채팅에서 답변이 오는지와 실리태번의 API 오류 알림을 확인해 주세요.';
+}
+
+export async function requestAnswer(context, prompt, responseLength, noAnswer) {
+    if (context.onlineStatus === 'no_connection') throw new Error('실리태번의 AI 연결을 먼저 설정해 주세요.');
+    const options = { prompt, api: context.mainApi, responseLength };
+    let answer;
+    try {
+        if (typeof context.generateRawData === 'function' && typeof context.extractMessageFromData === 'function') {
+            // generateRaw runs the chat's AI-output regex over the answer.
+            const data = await context.generateRawData(options);
+            answer = context.extractMessageFromData(data, options.api);
+        } else {
+            answer = await context.generateRaw({ ...options, trimNames: false });
+        }
+    } catch (error) {
+        throw new Error(describeRequestError(error, noAnswer), { cause: error });
+    }
+    const parsed = typeof answer === 'string' ? context.parseReasoningFromString?.(answer) : undefined;
+    return parsed?.content ?? answer;
 }
 
 export async function generateTheme(description, fields) {
@@ -233,21 +252,8 @@ export async function generateTheme(description, fields) {
         'Fields: '+JSON.stringify(active),
         'Theme request: '+description,
     ].join('\n');
-    const options = { prompt, api: context.mainApi, responseLength: 4096 };
-    let answer;
-    try {
-        if (typeof context.generateRawData === 'function' && typeof context.extractMessageFromData === 'function') {
-            // generateRaw runs the chat's AI-output regex over the generated HTML.
-            const data = await context.generateRawData(options);
-            answer = context.extractMessageFromData(data, options.api);
-        } else {
-            answer = await context.generateRaw({ ...options, trimNames: false });
-        }
-    } catch (error) {
-        throw new Error(describeRequestError(error), { cause: error });
-    }
-    const parsed = typeof answer === 'string' ? context.parseReasoningFromString?.(answer) : undefined;
-    return validateTheme(parsed?.content ?? answer, fields, true);
+    return validateTheme(await requestAnswer(context, prompt, 4096,
+        '모델 답변에서 테마 코드를 찾지 못했어요. 테마 설명을 짧게 적고 다시 생성해 주세요.'), fields, true);
 }
 
 export function combinedCode(settings) {

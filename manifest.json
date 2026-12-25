@@ -1,7 +1,7 @@
 {
   "display_name": "🗒️ 상태창 헬퍼",
   "author": "Gamja",
-  "version": "1.9.0",
+  "version": "1.10.0",
   "minimum_client_version": "1.19.0",
   "loading_order": 35,
   "js": "index.js",
